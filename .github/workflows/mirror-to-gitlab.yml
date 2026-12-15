@@ -34,4 +34,5 @@ jobs:
         run: |
           REPO_NAME="${{ github.event.repository.name }}"
           git remote add gitlab "https://oauth2:${GITLAB_TOKEN}@${GITLAB_HOST}/${GITLAB_NAMESPACE}/${REPO_NAME}.git"
-          git push gitlab --mirror
+          git push gitlab --all
+          git push gitlab --tags
