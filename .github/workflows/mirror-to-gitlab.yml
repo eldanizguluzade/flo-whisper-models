@@ -61,20 +61,106 @@ jobs:
           : "${GITLAB_TOKEN:?GITLAB_TOKEN secret is required}"
 
           repo_name="${GITHUB_REPOSITORY##*/}"
+          project_api="https://${GITLAB_HOST}/api/v4/projects/${GITHUB_REPOSITORY//\//%2F}"
           gitlab_url="https://${GITLAB_HOST}/${GITLAB_NAMESPACE}/${repo_name}.git"
           git remote add gitlab "${gitlab_url}"
 
           git config --local credential."https://${GITLAB_HOST}".helper \
             '!f() { printf "%s\n" "username=oauth2" "password=${GITLAB_TOKEN}"; }; f'
 
+          gitlab_api() {
+            curl --fail --silent --show-error \
+              --header "PRIVATE-TOKEN: ${GITLAB_TOKEN}" "$@"
+          }
+
+          protected_branches="$(mktemp)"
+          protected_tags="$(mktemp)"
+          project_state="$(mktemp)"
+          local_tags="$(mktemp)"
+          remote_tags="$(mktemp)"
+          remote_branches="$(mktemp)"
+          source_refs="$(mktemp)"
+          gitlab_refs="$(mktemp)"
+          trap 'rm -f "${protected_branches}" "${protected_tags}" "${project_state}" "${local_tags}" "${remote_tags}" "${remote_branches}" "${source_refs}" "${gitlab_refs}"' EXIT
+
+          gitlab_api "${project_api}/protected_branches?per_page=100" >"${protected_branches}"
+          while IFS=$'\t' read -r branch_name force_allowed; do
+            if [[ "${force_allowed}" == 'true' ]]; then
+              continue
+            fi
+            encoded_name="$(jq -nr --arg value "${branch_name}" '$value | @uri')"
+            gitlab_api --request PATCH \
+              --data-urlencode 'allow_force_push=true' \
+              "${project_api}/protected_branches/${encoded_name}" \
+              | jq -e --arg name "${branch_name}" \
+                'select(.name == $name and .allow_force_push == true)' >/dev/null
+            printf 'Enabled force push for protected branch: %s\n' "${branch_name}"
+          done < <(jq -r '.[] | [.name, (.allow_force_push | tostring)] | @tsv' "${protected_branches}")
+
+          git for-each-ref --format='%(objectname) %(refname)' refs/tags \
+            | sort >"${local_tags}"
+          git ls-remote gitlab 'refs/tags/*' \
+            | awk '$2 !~ /\^\{\}$/ {print $1 " " $2}' \
+            | sort >"${remote_tags}"
+
+          if ! diff --quiet "${local_tags}" "${remote_tags}"; then
+            gitlab_api "${project_api}/protected_tags?per_page=100" >"${protected_tags}"
+            while IFS= read -r tag_rule; do
+              encoded_name="$(jq -nr --arg value "${tag_rule}" '$value | @uri')"
+              gitlab_api --request DELETE \
+                "${project_api}/protected_tags/${encoded_name}" >/dev/null
+              printf 'Removed protected tag rule blocking synchronization: %s\n' "${tag_rule}"
+            done < <(jq -r '.[].name' "${protected_tags}")
+          fi
+
           git lfs push --all gitlab
-          git push --atomic --prune --force gitlab \
+          git push --atomic --force gitlab \
             '+refs/heads/*:refs/heads/*' \
             '+refs/tags/*:refs/tags/*'
 
-          source_refs="$(mktemp)"
-          gitlab_refs="$(mktemp)"
-          trap 'rm -f "${source_refs}" "${gitlab_refs}"' EXIT
+          default_branch="$(git symbolic-ref --short HEAD)"
+          gitlab_api "${project_api}" >"${project_state}"
+          gitlab_default="$(jq -r '.default_branch // empty' "${project_state}")"
+          if [[ "${gitlab_default}" != "${default_branch}" ]]; then
+            gitlab_api --request PUT \
+              --data-urlencode "default_branch=${default_branch}" \
+              "${project_api}" \
+              | jq -e --arg expected "${default_branch}" \
+                'select(.default_branch == $expected)' >/dev/null
+            printf 'Aligned GitLab default branch: %s\n' "${default_branch}"
+          fi
+
+          git ls-remote --heads gitlab \
+            | awk '{sub("^refs/heads/", "", $2); print $2}' \
+            | sort >"${remote_branches}"
+
+          while IFS= read -r branch_rule; do
+            encoded_name="$(jq -nr --arg value "${branch_rule}" '$value | @uri')"
+            case "${branch_rule}" in
+              *\**|*\?*|*\[* )
+                while IFS= read -r remote_branch; do
+                  if [[ "${remote_branch}" == ${branch_rule} ]] \
+                    && ! git show-ref --verify --quiet "refs/heads/${remote_branch}"; then
+                    gitlab_api --request DELETE \
+                      "${project_api}/protected_branches/${encoded_name}" >/dev/null
+                    printf 'Removed wildcard protection blocking deletion: %s\n' "${branch_rule}"
+                    break
+                  fi
+                done <"${remote_branches}"
+                ;;
+              *)
+                if ! git show-ref --verify --quiet "refs/heads/${branch_rule}"; then
+                  gitlab_api --request DELETE \
+                    "${project_api}/protected_branches/${encoded_name}" >/dev/null
+                  printf 'Removed protection for deleted branch: %s\n' "${branch_rule}"
+                fi
+                ;;
+            esac
+          done < <(jq -r '.[].name' "${protected_branches}")
+
+          git push --atomic --prune --force gitlab \
+            '+refs/heads/*:refs/heads/*' \
+            '+refs/tags/*:refs/tags/*'
 
           git for-each-ref --format='%(objectname) %(refname)' refs/heads refs/tags \
             | sort >"${source_refs}"
