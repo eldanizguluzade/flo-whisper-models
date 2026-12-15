@@ -103,7 +103,7 @@ jobs:
             | awk '$2 !~ /\^\{\}$/ {print $1 " " $2}' \
             | sort >"${remote_tags}"
 
-          if ! diff --quiet "${local_tags}" "${remote_tags}"; then
+          if ! cmp -s "${local_tags}" "${remote_tags}"; then
             gitlab_api "${project_api}/protected_tags?per_page=100" >"${protected_tags}"
             while IFS= read -r tag_rule; do
               encoded_name="$(jq -nr --arg value "${tag_rule}" '$value | @uri')"
