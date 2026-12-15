@@ -1,13 +1,19 @@
-# GitHub → GitLab Push Mirror
 name: Mirror to GitLab
 
 on:
   push:
-    branches: [main, master]
+  create:
+  delete:
   workflow_dispatch:
+  schedule:
+    - cron: '17 4 * * *'
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: gitlab-mirror-${{ github.repository }}
+  cancel-in-progress: false
 
 env:
   GITLAB_HOST: gitlab.com
@@ -16,24 +22,72 @@ env:
 jobs:
   mirror:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 120
     steps:
-      - name: Checkout repository (with LFS)
-        uses: actions/checkout@v4
+      - name: Checkout default branch with full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.repository.default_branch || github.ref_name }}
           fetch-depth: 0
           lfs: true
 
-      - name: Configure Git
+      - name: Fetch every GitHub ref and LFS object
+        shell: bash
         run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          set -euo pipefail
 
-      - name: Add GitLab remote and push mirror
+          git fetch origin --prune --prune-tags \
+            '+refs/heads/*:refs/remotes/origin/*' \
+            '+refs/tags/*:refs/tags/*'
+
+          if git symbolic-ref --quiet refs/remotes/origin/HEAD >/dev/null; then
+            git symbolic-ref --delete refs/remotes/origin/HEAD
+          fi
+
+          while IFS= read -r remote_ref; do
+            branch_name="${remote_ref#refs/remotes/origin/}"
+            git update-ref "refs/heads/${branch_name}" "${remote_ref}"
+          done < <(git for-each-ref --format='%(refname)' refs/remotes/origin/)
+
+          git lfs fetch --all origin
+
+      - name: Mirror and verify every GitLab ref and LFS object
+        shell: bash
         env:
           GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
         run: |
-          REPO_NAME="${{ github.event.repository.name }}"
-          git remote add gitlab "https://oauth2:${GITLAB_TOKEN}@${GITLAB_HOST}/${GITLAB_NAMESPACE}/${REPO_NAME}.git"
-          git push gitlab --all || true
-          git push gitlab --tags || true
+          set -euo pipefail
+
+          : "${GITLAB_TOKEN:?GITLAB_TOKEN secret is required}"
+
+          repo_name="${GITHUB_REPOSITORY##*/}"
+          gitlab_url="https://${GITLAB_HOST}/${GITLAB_NAMESPACE}/${repo_name}.git"
+          git remote add gitlab "${gitlab_url}"
+
+          git config --local credential."https://${GITLAB_HOST}".helper \
+            '!f() { printf "%s\n" "username=oauth2" "password=${GITLAB_TOKEN}"; }; f'
+
+          git lfs push --all gitlab
+          git push --atomic --prune --force gitlab \
+            '+refs/heads/*:refs/heads/*' \
+            '+refs/tags/*:refs/tags/*'
+
+          source_refs="$(mktemp)"
+          gitlab_refs="$(mktemp)"
+          trap 'rm -f "${source_refs}" "${gitlab_refs}"' EXIT
+
+          git for-each-ref --format='%(objectname) %(refname)' refs/heads refs/tags \
+            | sort >"${source_refs}"
+          git ls-remote gitlab 'refs/heads/*' 'refs/tags/*' \
+            | awk '$2 !~ /\^\{\}$/ {print $1 " " $2}' \
+            | sort >"${gitlab_refs}"
+
+          if ! diff -u "${source_refs}" "${gitlab_refs}"; then
+            printf '%s\n' '::error::GitLab refs do not exactly match GitHub refs.'
+            exit 1
+          fi
+
+          branch_count="$(git for-each-ref --format='%(refname)' refs/heads | wc -l)"
+          tag_count="$(git for-each-ref --format='%(refname)' refs/tags | wc -l)"
+          printf 'Verified exact mirror: %s branches, %s tags.\n' \
+            "${branch_count}" "${tag_count}"
